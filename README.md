@@ -24,22 +24,28 @@ The version and date are printed on page 1 of each PDF and on the landing page.
 
 ## Publish
 
-After a change under `docs/partner` merges in tn-node-deployment, run the Publish workflow on `main` of this repo, from the Actions tab or with:
+A merge to `main` of tn-node-deployment that changes `docs/partner` publishes without further steps: a workflow there starts the Publish workflow on `main` of this repo and waits until the site serves the merged documents (see [Automatic publishing](#automatic-publishing)).
+A push to `main` of this repo also publishes.
+
+The manual run remains as the fallback, from the Actions tab or with:
 
 ```sh
 gh workflow run publish.yml --repo Telcoin-Association/tn-partner-site --ref main
 ```
 
-A push to `main` of this repo also publishes.
 A manual run on another branch builds and checks the site but does not deploy it.
-
-Publishing is manual for two reasons.
-A workflow in one repo cannot start one in another without a token, and none is set up (see [Automatic publishing later](#automatic-publishing-later)).
-A schedule does not work either: GitHub switches a scheduled workflow off after 60 days without activity in the repo, and this repo rarely changes.
+To tell whether the site serves what `main` of tn-node-deployment holds, see [Check that the site is current](#check-that-the-site-is-current).
 
 ## Check that the site is current
 
-The site is current when `source_tree` in its `source.txt` equals the tree hash of `docs/partner` on tn-node-deployment `main`:
+The site is current when `source_tree` in its `source.txt` equals the tree hash of `docs/partner` on tn-node-deployment `main`.
+In a clone of tn-node-deployment, `bash tools/check-partner-site.sh` makes that comparison against `git rev-parse HEAD:docs/partner`; after a `git fetch origin`, `--rev origin/main` asks about `main`:
+
+```sh
+git fetch origin && bash tools/check-partner-site.sh --rev origin/main
+```
+
+The same comparison by hand:
 
 ```sh
 curl -fsS https://run.telcoin.network/source.txt | grep '^source_tree:'
@@ -87,8 +93,9 @@ Each failure prints `error: gate <n>: ...` with the document it concerns.
 Gates 0 to 5 are reported together for all four documents; a check that an earlier failure makes meaningless for a document is skipped (a truncated PDF is not searched for text).
 Gate 6 runs once they pass.
 The script exits 0 when the site is built, 1 when a gate failed, and 2 on a usage or environment error such as a missing tool.
-Failures of gates 0 to 5 are fixed in tn-node-deployment and then published with a new run.
-The exception is a new logo, which fails gate 1 until its hash is in `LOGO_SHA256` here (see [Add or rename a document](#add-or-rename-a-document)).
+Failures of gates 0 to 5 are fixed in tn-node-deployment, and the merge of the fix publishes it.
+A pull request check there (`tools/check-partner-docs.sh`, CI job "partner documents") fails a `version` or `date` that gate 3 would refuse and a page 1 that lacks the line of gate 4, so those two refusals show before the merge.
+The exceptions are a new logo, which fails gate 1 until its hash is in `LOGO_SHA256` here, and a renamed document, which fails gate 1 until `build-site.sh` here names the new stem (see [Add or rename a document](#add-or-rename-a-document)).
 In a local build, a gate 0 failure can also be an uncommitted change in `src`, or a `src` that is not the top of a git checkout.
 Gate 6 points at `build-site.sh` or `site/` in this repo.
 Files under `docs/partner` that the build does not read, such as `theme.css` or `template.html`, are not checked and never reach the site.
@@ -134,16 +141,58 @@ The logo is pinned: `LOGO_SHA256` in `build-site.sh` holds the SHA-256 of the re
 The site serves the SVG from its own origin, and an SVG can carry script.
 After a logo change in tn-node-deployment, review the new file, put its SHA-256 (from `sha256sum`) in `LOGO_SHA256` and push to `main` here.
 
-## Automatic publishing later
+## Automatic publishing
 
-The workflow also runs on a `repository_dispatch` event of type `partner-docs-updated`, so a job in tn-node-deployment could publish after each merge to `docs/partner`.
-That job needs a credential that can write to this repo: a GitHub App installation token, or a fine-grained token with "Contents: read and write" on this repo only.
-None is set up.
-The call it would make, with that credential in `GH_TOKEN`:
+The sender is `.github/workflows/publish-partner-site.yml` in tn-node-deployment.
+It runs on a push to `main` there that changes `docs/partner/**`, and by hand:
 
 ```sh
-gh api repos/Telcoin-Association/tn-partner-site/dispatches -f event_type=partner-docs-updated
+gh workflow run publish-partner-site.yml --repo Telcoin-Association/tn-node-deployment --ref main
 ```
+
+Its job runs in the environment `partner-site` of tn-node-deployment, whose deployments are limited to `main`.
+
+Its credential is a GitHub App owned by the organization, `tn-partner-site-publisher`, with its webhook off, installed on this repo only.
+The app has one repository permission, Actions: Read and write.
+Its Client ID is the variable `PARTNER_SITE_APP_CLIENT_ID` and its private key the secret `PARTNER_SITE_APP_PRIVATE_KEY`, both in the `partner-site` environment of tn-node-deployment.
+Nothing is stored in this repo.
+
+The sender mints an installation token for this repo with `actions: write` only (`actions/create-github-app-token` with `repositories: tn-partner-site` and `permission-actions: write`).
+It then makes one call with that token, `POST /repos/Telcoin-Association/tn-partner-site/actions/workflows/publish.yml/dispatches` with `ref=main`, which is a `workflow_dispatch` run of Publish on `main`.
+The call passes no commit: Publish reads `main` of tn-node-deployment as on any other run, so the token cannot choose what is published.
+
+Then the sender runs `bash tools/check-partner-site.sh --wait` in tn-node-deployment.
+It reads `https://run.telcoin.network/source.txt` every 20 seconds, at most 60 times (20 minutes, longer when fetches stall), until `source_tree` equals the `docs/partner` tree of the merged commit.
+The sender's run is red on `main` of tn-node-deployment when the site does not serve the merged documents by then.
+
+The sender uses `workflow_dispatch` and not a `repository_dispatch` event.
+A repository dispatch needs the permission Contents: write, which can also push to this repo and so change what run.telcoin.network serves.
+Actions: write manages workflows and their runs (start, cancel, re-run, disable, delete runs and caches) and cannot change a file.
+
+### Read a red run
+
+The step of the sender that failed says where to look:
+
+- The token step: the app was uninstalled or suspended, its key was deleted, or the variable or the secret is missing from the `partner-site` environment.
+- The dispatch step: the app lost Actions: Read and write, or `publish.yml` was renamed here.
+- The wait step: Publish here was refused by a gate of `build-site.sh`, or the deploy took longer than the wait.
+  For a refusal, open the latest Publish run of this repo, fix the document in tn-node-deployment and merge again; [What the build checks](#what-the-build-checks) names the failures that are fixed here instead.
+  For a slow deploy, a manual run of the sender on `main` checks again.
+
+The sender's last step prints the manual command and the latest Publish runs.
+
+### Rotate the key
+
+1. In the app's settings (step 10 of [One-time setup](#one-time-setup)), generate a new private key.
+2. Store it in tn-node-deployment:
+
+   ```sh
+   gh secret set PARTNER_SITE_APP_PRIVATE_KEY --env partner-site --repo Telcoin-Association/tn-node-deployment < key.pem
+   ```
+
+3. Run the sender by hand on `main` once and check that it ends green.
+4. Delete the old key in the app's settings.
+5. Delete the `.pem` file.
 
 ## One-time setup
 
@@ -180,8 +229,24 @@ Follow these steps once, after the repo is created on GitHub.
       Expect the deploy step to fail with an error from the Pages deployment API.
       Without `environment:` the job is outside the `github-pages` environment, so the branch limit does not apply to it.
       GitHub does not document whether the Pages API then refuses the deployment, so this run shows what happens rather than what must happen.
+10. Org settings, Developer settings, GitHub Apps, New GitHub App: create `tn-partner-site-publisher`, the credential of [Automatic publishing](#automatic-publishing).
+    Give it this repo's URL as its homepage URL, untick "Active" under Webhook, set the repository permission Actions to "Read and write" and no other permission, and under "Where can this GitHub App be installed?" choose "Only on this account".
+    GitHub adds the mandatory Metadata: Read-only permission itself.
+    On the app's page, note the Client ID and generate a private key, which downloads a `.pem` file.
+11. The app's page, Install App: install it on the organization with "Only select repositories" and choose tn-partner-site alone.
+12. tn-node-deployment settings, Environments: create `partner-site` and limit its deployment branches to `main`.
+    Do this before the sender first runs there: a job that names an environment that does not exist creates it, without the branch limit.
+    Store the Client ID and the key in it, then delete the `.pem` file:
 
-To retire the site, delete the `run` record at the DNS host, wait for its TTL to pass, remove the custom domain, then unpublish the site.
+    ```sh
+    gh variable set PARTNER_SITE_APP_CLIENT_ID --env partner-site --repo Telcoin-Association/tn-node-deployment --body '<client-id>'
+    gh secret set PARTNER_SITE_APP_PRIVATE_KEY --env partner-site --repo Telcoin-Association/tn-node-deployment < key.pem
+    ```
+
+13. Run the sender by hand on `main` (see [Automatic publishing](#automatic-publishing)) and check that it ends green.
+
+To retire the site, first remove the sender in tn-node-deployment and delete the app of step 10, so that no merge there starts Publish.
+Next, delete the `run` record at the DNS host, wait for its TTL to pass, remove the custom domain, then unpublish the site.
 Keep the verification TXT record of step 1.
 Once the `run` record is gone, `run.telcoin.network` resolves through the wildcard record of `telcoin.network`, so the links partners hold open whatever the wildcard serves.
 
